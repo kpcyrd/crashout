@@ -1,0 +1,19 @@
+[package]
+name = "crashout"
+version = "0.1.0"
+description = "Bullet-proofing daemons for the open internet"
+repository = "https://github.com/kpcyrd/crashout"
+authors = ["kpcyrd <git@rxv.cc>"]
+license = "AGPL-3.0-or-later"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+colored = "3"
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures-util = { version = "0.3", default-features = false }
+rlimit = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "3"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
