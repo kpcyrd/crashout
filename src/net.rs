@@ -32,9 +32,8 @@ trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 type DynStream<'a> = Box<dyn AsyncStream + 'a>;
 
-async fn task_connected(mut socket: DynStream<'_>, mut steps: &[Step]) -> Result<()> {
-    while let Some((step, remaining)) = steps.split_first() {
-        steps = remaining;
+async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<()> {
+    for step in &ctx.config.steps {
         match step {
             Step::Send(data) => {
                 socket.write_all(data.as_bytes()).await?;
@@ -145,7 +144,7 @@ async fn task(ctx: Arc<Context>, health_tx: mpsc::UnboundedSender<Exit>) -> Opti
         })
     };
 
-    let task = task_connected(Box::new(socket.deref_mut()), &ctx.config.steps);
+    let task = task_connected(Box::new(socket.deref_mut()), ctx);
     tokio::pin!(task);
 
     // If the task completes before the aliveness cutoff, the host is considered rejected
@@ -205,9 +204,22 @@ pub async fn run(ctx: &Arc<Context>, health_tx: mpsc::UnboundedSender<Exit>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::Args;
+    use crate::config::Config;
     use std::pin::Pin;
     use std::task::{Context as TaskContext, Poll};
     use tokio::io::ReadBuf;
+
+    fn ctx(config: Config) -> Arc<Context> {
+        Arc::new(Context::new(
+            &Args {
+                config: None,
+                limit: 10,
+                target: "127.0.0.1:1234".parse().unwrap(),
+            },
+            config,
+        ))
+    }
 
     struct Chunks<'a> {
         chunks: &'a [&'a [u8]],
@@ -247,9 +259,11 @@ mod tests {
     #[tokio::test]
     async fn task_connected_accepts_borrowed_stream() {
         let (mut socket, mut peer) = tokio::io::duplex(16);
-        let steps = [Step::Send("hello".into()), Step::Disconnect];
+        let steps = vec![Step::Send("hello".into()), Step::Disconnect];
 
-        task_connected(Box::new(&mut socket), &steps).await.unwrap();
+        task_connected(Box::new(&mut socket), ctx(Config { steps }))
+            .await
+            .unwrap();
         socket.write_all(b"!").await.unwrap();
 
         let mut received = [0; 6];
