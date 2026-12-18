@@ -1,11 +1,22 @@
 use crate::Context;
+use crate::config::{Recv, Step};
+use crate::errors::*;
+use rustls_platform_verifier::BuilderVerifierExt;
 use std::mem::DropGuard;
+use std::ops::DerefMut;
 use std::sync::Arc;
-use tokio::io::AsyncReadExt;
+use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::{JoinSet, yield_now};
 use tokio::time::{self, Duration, timeout};
+use tokio_rustls::{
+    TlsConnector,
+    client::TlsStream,
+    rustls::{
+        ClientConfig, DEFAULT_VERSIONS, crypto::aws_lc_rs::default_provider, pki_types::ServerName,
+    },
+};
 
 const SPAWN_RATE: Duration = Duration::from_millis(1);
 // The host is considered alive if the connection didn't get closed during this time
@@ -17,20 +28,104 @@ pub enum Exit {
     Accepted,
 }
 
-async fn task_connected(socket: &mut TcpStream, ctx: Arc<Context>) {
-    for _step in &ctx.config.steps {
-        // TODO: do something with steps
+trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+type DynStream<'a> = Box<dyn AsyncStream + 'a>;
+
+async fn task_connected(mut socket: DynStream<'_>, mut steps: &[Step]) -> Result<()> {
+    while let Some((step, remaining)) = steps.split_first() {
+        steps = remaining;
+        match step {
+            Step::Send(data) => {
+                socket.write_all(data.as_bytes()).await?;
+            }
+            Step::Recv(Recv::Until(recv)) => {
+                recv_until(&mut socket, recv.as_bytes()).await?;
+            }
+            Step::Recv(Recv::Exact(recv)) => {
+                let mut buf = vec![0u8; recv.len()];
+                socket.read_exact(&mut buf).await?;
+                if buf != recv.as_bytes() {
+                    bail!("Unexpected data received");
+                }
+            }
+            Step::Throttle { reads, writes } => todo!(),
+            Step::Tls { sni } => {
+                let tls = rustls(socket, sni.as_deref()).await?;
+                socket = Box::new(tls);
+            }
+            Step::Sleep { sec, ms } => {
+                let duration = Duration::from_secs(*sec) + Duration::from_millis(*ms);
+                time::sleep(duration).await;
+            }
+            Step::Shutdown => {
+                socket.shutdown().await?;
+            }
+            Step::Disconnect => return Ok(()),
+        }
     }
 
     // Slowly read from the socket to check if we got disconnected
+    wait_until_fin(&mut socket).await
+}
+
+async fn rustls<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: T,
+    sni: Option<&str>,
+) -> Result<TlsStream<T>> {
+    let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(DEFAULT_VERSIONS)
+        .unwrap()
+        .with_platform_verifier()
+        .unwrap()
+        .with_no_client_auth();
+
+    let domain = if let Some(sni) = sni {
+        sni
+    } else {
+        config.enable_sni = false;
+        "localhost"
+    };
+
+    let domain = ServerName::try_from(domain)?.to_owned();
+
+    let connector = TlsConnector::from(Arc::new(config));
+    let stream = connector.connect(domain, stream).await?;
+
+    Ok(stream)
+}
+
+async fn recv_until<R: AsyncRead + Unpin>(reader: &mut R, needle: &[u8]) -> io::Result<()> {
+    if needle.is_empty() {
+        return Ok(());
+    }
+
+    let mut buf = [0u8; 256];
+    let mut pending = Vec::new();
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        pending.extend_from_slice(&buf[..n]);
+        if pending.windows(needle.len()).any(|window| window == needle) {
+            return Ok(());
+        }
+        let discard = pending.len().saturating_sub(needle.len() - 1);
+        pending.drain(..discard);
+    }
+}
+
+async fn wait_until_fin<R: AsyncRead + Unpin>(reader: &mut R) -> Result<()> {
     let mut buf = [0u8; 16];
     loop {
-        match socket.read(&mut buf).await {
+        match reader.read(&mut buf).await {
             Ok(0) => break,
             Ok(_) => continue,
             Err(_) => break,
         }
     }
+    Ok(())
 }
 
 async fn task(ctx: Arc<Context>, health_tx: mpsc::UnboundedSender<Exit>) -> Option<Exit> {
@@ -50,7 +145,7 @@ async fn task(ctx: Arc<Context>, health_tx: mpsc::UnboundedSender<Exit>) -> Opti
         })
     };
 
-    let task = task_connected(&mut socket, ctx);
+    let task = task_connected(Box::new(socket.deref_mut()), &ctx.config.steps);
     tokio::pin!(task);
 
     // If the task completes before the aliveness cutoff, the host is considered rejected
@@ -62,7 +157,7 @@ async fn task(ctx: Arc<Context>, health_tx: mpsc::UnboundedSender<Exit>) -> Opti
     health_tx.send(Exit::Accepted).ok();
 
     // Let the task complete
-    task.await;
+    task.await.ok();
 
     // We already reported the status
     None
@@ -104,5 +199,88 @@ pub async fn run(ctx: &Arc<Context>, health_tx: mpsc::UnboundedSender<Exit>) -> 
                 time::sleep(Duration::from_millis(100)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::io::ReadBuf;
+
+    struct Chunks<'a> {
+        chunks: &'a [&'a [u8]],
+        index: usize,
+        offset: usize,
+    }
+
+    impl<'a> Chunks<'a> {
+        fn new(chunks: &'a [&'a [u8]]) -> Self {
+            Self {
+                chunks,
+                index: 0,
+                offset: 0,
+            }
+        }
+    }
+
+    impl AsyncRead for Chunks<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(&chunk) = self.chunks.get(self.index) {
+                let n = (chunk.len() - self.offset).min(buf.remaining());
+                buf.put_slice(&chunk[self.offset..self.offset + n]);
+                self.offset += n;
+                if self.offset == chunk.len() {
+                    self.index += 1;
+                    self.offset = 0;
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn task_connected_accepts_borrowed_stream() {
+        let (mut socket, mut peer) = tokio::io::duplex(16);
+        let steps = [Step::Send("hello".into()), Step::Disconnect];
+
+        task_connected(Box::new(&mut socket), &steps).await.unwrap();
+        socket.write_all(b"!").await.unwrap();
+
+        let mut received = [0; 6];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"hello!");
+    }
+
+    #[tokio::test]
+    async fn recv_until_matches_across_reads() {
+        let mut reader = Chunks::new(&[b"prefix ab", b"ab", b"ac suffix"]);
+        recv_until(&mut reader, b"ababac").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recv_until_matches_needle_longer_than_buffer() {
+        let mut reader = Chunks::new(&[b"prefix 12345678901234567890 suffix"]);
+        recv_until(&mut reader, b"12345678901234567890")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recv_until_stops_at_eof_without_matching_stale_bytes() {
+        let mut reader = Chunks::new(&[b"abcdefghijklmnop", b"q"]);
+        let err = recv_until(&mut reader, b"qbc").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn recv_until_accepts_empty_needle() {
+        let mut reader = tokio::io::empty();
+        recv_until(&mut reader, b"").await.unwrap();
     }
 }
