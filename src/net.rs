@@ -4,7 +4,10 @@ use crate::errors::*;
 use std::mem::DropGuard;
 use std::ops::DerefMut;
 use std::sync::Arc;
-use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{
+    self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+    BufStream,
+};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::{JoinSet, yield_now};
@@ -21,8 +24,8 @@ pub enum Exit {
     Accepted,
 }
 
-trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+trait AsyncStream: AsyncBufRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncBufRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 type DynStream<'a> = Box<dyn AsyncStream + 'a>;
 
 async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<()> {
@@ -30,6 +33,7 @@ async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<
         match step {
             Step::Send(data) => {
                 socket.write_all(data.as_bytes()).await?;
+                socket.flush().await?;
             }
             Step::Recv(Recv::Until(recv)) => {
                 recv_until(&mut socket, recv.as_bytes()).await?;
@@ -44,7 +48,7 @@ async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<
             Step::Throttle { reads, writes } => todo!(),
             Step::Tls { sni } => {
                 let tls = rustls(socket, sni.as_deref(), &ctx).await?;
-                socket = Box::new(tls);
+                socket = Box::new(BufStream::new(tls));
             }
             Step::Sleep { sec, ms } => {
                 let duration = Duration::from_secs(*sec) + Duration::from_millis(*ms);
@@ -83,24 +87,65 @@ async fn rustls<T: AsyncRead + AsyncWrite + Unpin>(
     Ok(stream)
 }
 
-async fn recv_until<R: AsyncRead + Unpin>(reader: &mut R, needle: &[u8]) -> io::Result<()> {
+async fn recv_until<R: AsyncBufRead + Unpin>(reader: &mut R, needle: &[u8]) -> io::Result<()> {
     if needle.is_empty() {
         return Ok(());
     }
 
-    let mut buf = [0u8; 256];
-    let mut pending = Vec::new();
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    // Use the Knuth-Morris-Pratt algorithm to efficiently search for the needle
+    // in the stream, even across buffer boundaries.
+    //
+    // This is something like strstr() would do internally, but we need to handle the case when
+    // we need to fetch the next buffer and resume our search. Since KMP never backtracks, we don't
+    // need to keep a copy around, making the search zero-copy.
+
+    // Build the prefix suffix table, to track overlapping prefixes without rescanning
+    let mut prefixes = vec![0; needle.len()];
+    let mut matched = 0;
+    for i in 1..needle.len() {
+        while matched > 0 && needle[i] != needle[matched] {
+            matched = prefixes[matched - 1];
         }
-        pending.extend_from_slice(&buf[..n]);
-        if pending.windows(needle.len()).any(|window| window == needle) {
+        if needle[i] == needle[matched] {
+            matched += 1;
+        }
+        prefixes[i] = matched;
+    }
+
+    // Run the search, transparently switch to the next buffer when necessary
+    // Only backtrack the search needle, but never the stream itself
+    matched = 0;
+    loop {
+        let (consumed, found) = {
+            let buf = reader.fill_buf().await?;
+            if buf.is_empty() {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+
+            let mut consumed = 0;
+            for byte in buf {
+                // Didn't match, backtrack the needle using the prefix table
+                while matched > 0 && *byte != needle[matched] {
+                    matched = prefixes[matched - 1];
+                }
+                // Matched, advance the needle
+                if *byte == needle[matched] {
+                    matched += 1;
+                }
+                consumed += 1;
+                // Needle fully matched
+                if matched == needle.len() {
+                    break;
+                }
+            }
+            // Return how many bytes we consumed, and whether we found the needle
+            (consumed, matched == needle.len())
+        };
+        // Remove the bytes we processed from the BufReader
+        reader.consume(consumed);
+        if found {
             return Ok(());
         }
-        let discard = pending.len().saturating_sub(needle.len() - 1);
-        pending.drain(..discard);
     }
 }
 
@@ -133,7 +178,7 @@ async fn task(ctx: Arc<Context>, health_tx: mpsc::UnboundedSender<Exit>) -> Opti
         })
     };
 
-    let task = task_connected(Box::new(socket.deref_mut()), ctx);
+    let task = task_connected(Box::new(BufStream::new(socket.deref_mut())), ctx);
     tokio::pin!(task);
 
     // If the task completes before the aliveness cutoff, the host is considered rejected
@@ -195,9 +240,10 @@ mod tests {
     use super::*;
     use crate::args::Args;
     use crate::config::Config;
+    use std::io::Cursor;
     use std::pin::Pin;
     use std::task::{Context as TaskContext, Poll};
-    use tokio::io::ReadBuf;
+    use tokio::io::{BufReader, ReadBuf};
 
     fn ctx(config: Config) -> Arc<Context> {
         let ctx = Context::new(
@@ -249,13 +295,16 @@ mod tests {
 
     #[tokio::test]
     async fn task_connected_accepts_borrowed_stream() {
-        let (mut socket, mut peer) = tokio::io::duplex(16);
+        let (socket, mut peer) = tokio::io::duplex(16);
         let steps = vec![Step::Send("hello".into()), Step::Disconnect];
+        let mut socket = BufStream::new(socket);
 
         task_connected(Box::new(&mut socket), ctx(Config { steps }))
             .await
             .unwrap();
         socket.write_all(b"!").await.unwrap();
+        socket.flush().await.unwrap();
+        drop(socket);
 
         let mut received = [0; 6];
         peer.read_exact(&mut received).await.unwrap();
@@ -264,28 +313,51 @@ mod tests {
 
     #[tokio::test]
     async fn recv_until_matches_across_reads() {
-        let mut reader = Chunks::new(&[b"prefix ab", b"ab", b"ac suffix"]);
+        let mut reader = BufReader::new(Chunks::new(&[b"prefix ab", b"ab", b"abac suffix"]));
         recv_until(&mut reader, b"ababac").await.unwrap();
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, b" suffix");
     }
 
     #[tokio::test]
     async fn recv_until_matches_needle_longer_than_buffer() {
-        let mut reader = Chunks::new(&[b"prefix 12345678901234567890 suffix"]);
-        recv_until(&mut reader, b"12345678901234567890")
-            .await
-            .unwrap();
+        let needle = "a".repeat(300) + "b";
+        let data = format!("prefix {needle} suffix");
+        let mut reader = BufReader::with_capacity(8, Cursor::new(data));
+        recv_until(&mut reader, needle.as_bytes()).await.unwrap();
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, b" suffix");
     }
 
     #[tokio::test]
     async fn recv_until_stops_at_eof_without_matching_stale_bytes() {
-        let mut reader = Chunks::new(&[b"abcdefghijklmnop", b"q"]);
+        let mut reader = BufReader::new(Chunks::new(&[b"abcdefghijklmnop", b"q"]));
         let err = recv_until(&mut reader, b"qbc").await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[tokio::test]
     async fn recv_until_accepts_empty_needle() {
-        let mut reader = tokio::io::empty();
+        let mut reader = Cursor::new(b"untouched");
         recv_until(&mut reader, b"").await.unwrap();
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, b"untouched");
+    }
+
+    #[tokio::test]
+    async fn recv_until_preserves_buffered_data_for_following_steps() {
+        let (stream, mut peer) = tokio::io::duplex(64);
+        peer.write_all(b"first\r\nsecond\r\nlast").await.unwrap();
+        let mut reader = BufStream::new(stream);
+
+        recv_until(&mut reader, b"\r\n").await.unwrap();
+        recv_until(&mut reader, b"\r\n").await.unwrap();
+
+        let mut remaining = [0; 4];
+        reader.read_exact(&mut remaining).await.unwrap();
+        assert_eq!(&remaining, b"last");
     }
 }
