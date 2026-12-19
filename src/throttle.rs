@@ -1,21 +1,58 @@
-use crate::config::Time;
+use crate::config::{self, Time};
 use serde::Deserialize;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{self, AsyncRead, AsyncWrite};
 use tokio::time::{self, Sleep};
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-pub struct Config {
-    pub reads: Option<Throttle>,
-    pub writes: Option<Throttle>,
-}
-
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Throttle {
+pub struct Config {
     pub bytes: usize,
     #[serde(flatten)]
     pub time: Time,
+}
+
+pub struct Throttle {
+    throttle: Option<Config>,
+    sleep: Option<Pin<Box<Sleep>>>,
+    permitted_bytes: usize,
+}
+
+impl Throttle {
+    pub fn new(config: Option<Config>) -> Self {
+        let permitted_bytes = config.as_ref().map(|c| c.bytes).unwrap_or(0);
+        Self {
+            throttle: config,
+            sleep: None,
+            permitted_bytes,
+        }
+    }
+
+    pub fn poll_permitted_bytes(&mut self, cx: &mut Context<'_>) -> Poll<usize> {
+        let Some(throttle) = &self.throttle else {
+            return Poll::Ready(usize::MAX);
+        };
+
+        // Setup or resume sleep to get more permitted bytes
+        if self.permitted_bytes == 0 {
+            let sleep = self
+                .sleep
+                .get_or_insert_with(|| Box::pin(time::sleep(throttle.time.to_duration())));
+
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+
+            self.sleep = None;
+            self.permitted_bytes = throttle.bytes;
+        }
+
+        Poll::Ready(self.permitted_bytes)
+    }
+
+    pub fn consume(&mut self, amount: usize) {
+        self.permitted_bytes = self.permitted_bytes.saturating_sub(amount);
+    }
 }
 
 pub struct Stream<RW> {
@@ -23,7 +60,7 @@ pub struct Stream<RW> {
 }
 
 impl<RW> Stream<RW> {
-    pub fn new(inner: RW, throttle: Config) -> Self {
+    pub fn new(inner: RW, throttle: config::Throttle) -> Self {
         Self {
             inner: Reader::new(Writer::new(inner, throttle.writes), throttle.reads),
         }
@@ -60,20 +97,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Stream<W> {
 
 pub struct Reader<R> {
     inner: R,
-    throttle: Option<Throttle>,
-    sleep: Option<Pin<Box<Sleep>>>,
-    permitted_bytes: usize,
+    throttle: Throttle,
 }
 
 impl<R> Reader<R> {
-    pub fn new(inner: R, throttle: Option<Throttle>) -> Self {
-        let permitted_bytes = throttle.as_ref().map(|t| t.bytes).unwrap_or(usize::MAX);
-        Self {
-            inner,
-            throttle,
-            sleep: None,
-            permitted_bytes,
-        }
+    pub fn new(inner: R, throttle: Option<Config>) -> Self {
+        let throttle = Throttle::new(throttle);
+        Self { inner, throttle }
     }
 }
 
@@ -85,22 +115,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for Reader<R> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
 
-        if this.permitted_bytes == 0
-            && let Some(throttle) = &this.throttle
-        {
-            let sleep = this
-                .sleep
-                .get_or_insert_with(|| Box::pin(time::sleep(throttle.time.to_duration())));
-
-            if sleep.as_mut().poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-
-            this.sleep = None;
-            this.permitted_bytes = throttle.bytes;
-        }
-
-        let limit = buf.remaining().min(this.permitted_bytes);
+        let Poll::Ready(limit) = this.throttle.poll_permitted_bytes(cx) else {
+            return Poll::Pending;
+        };
+        let limit = buf.remaining().min(limit);
 
         let (result, n) = {
             let mut limited = io::ReadBuf::new(buf.initialize_unfilled_to(limit));
@@ -111,7 +129,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Reader<R> {
         match result {
             Poll::Ready(Ok(())) => {
                 buf.advance(n);
-                this.permitted_bytes = this.permitted_bytes.saturating_sub(n);
+                this.throttle.consume(n);
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -140,20 +158,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Reader<W> {
 
 pub struct Writer<W> {
     inner: W,
-    throttle: Option<Throttle>,
-    sleep: Option<Pin<Box<Sleep>>>,
-    permitted_bytes: usize,
+    throttle: Throttle,
 }
 
 impl<W> Writer<W> {
-    pub fn new(inner: W, throttle: Option<Throttle>) -> Self {
-        let permitted_bytes = throttle.as_ref().map(|t| t.bytes).unwrap_or(usize::MAX);
-        Self {
-            inner,
-            throttle,
-            sleep: None,
-            permitted_bytes,
-        }
+    pub fn new(inner: W, throttle: Option<Config>) -> Self {
+        let throttle = Throttle::new(throttle);
+        Self { inner, throttle }
     }
 }
 
@@ -175,26 +186,14 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Writer<W> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
 
-        if this.permitted_bytes == 0
-            && let Some(throttle) = &this.throttle
-        {
-            let sleep = this
-                .sleep
-                .get_or_insert_with(|| Box::pin(time::sleep(throttle.time.to_duration())));
-
-            if sleep.as_mut().poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-
-            this.sleep = None;
-            this.permitted_bytes = throttle.bytes;
-        }
-
-        let buf = &buf[..buf.len().min(this.permitted_bytes)];
+        let Poll::Ready(limit) = this.throttle.poll_permitted_bytes(cx) else {
+            return Poll::Pending;
+        };
+        let buf = &buf[..buf.len().min(limit)];
 
         match Pin::new(&mut this.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
-                this.permitted_bytes = this.permitted_bytes.saturating_sub(n);
+                this.throttle.consume(n);
                 Poll::Ready(Ok(n))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -220,7 +219,7 @@ mod tests {
     #[tokio::test]
     async fn stream_reads_and_writes() {
         let (inner, mut peer) = io::duplex(16);
-        let mut stream = Stream::new(inner, Config::default());
+        let mut stream = Stream::new(inner, Default::default());
 
         peer.write_all(b"hello").await.unwrap();
         peer.shutdown().await.unwrap();
@@ -241,7 +240,7 @@ mod tests {
         let data = "hello world";
         let mut reader = Reader::new(
             data.as_bytes(),
-            Some(Throttle {
+            Some(Config {
                 bytes: 2,
                 time: Time { sec: 0, ms: 256 },
             }),
@@ -284,7 +283,7 @@ mod tests {
     async fn test_throttle_read_to_end() {
         let mut reader = Reader::new(
             "hello world".as_bytes(),
-            Some(Throttle {
+            Some(Config {
                 bytes: 1,
                 time: Time { sec: 0, ms: 1 },
             }),
@@ -300,7 +299,7 @@ mod tests {
         let mut buf = Vec::new();
         let mut writer = Writer::new(
             &mut buf,
-            Some(Throttle {
+            Some(Config {
                 bytes: 2,
                 time: Time { sec: 0, ms: 256 },
             }),
@@ -348,7 +347,7 @@ mod tests {
         let mut buf = Vec::new();
         let mut writer = Writer::new(
             &mut buf,
-            Some(Throttle {
+            Some(Config {
                 bytes: 1,
                 time: Time { sec: 0, ms: 1 },
             }),

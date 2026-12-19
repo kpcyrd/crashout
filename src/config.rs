@@ -31,12 +31,19 @@ impl Config {
 pub enum Step {
     Send(String),
     Recv(Recv),
-    Throttle(throttle::Config),
+    Throttle(Throttle),
     Unthrottle,
     Tls { sni: Option<String> },
     Sleep(Time),
     Shutdown,
     Disconnect,
+}
+
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Throttle {
+    pub reads: Option<throttle::Config>,
+    pub writes: Option<throttle::Config>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -101,9 +108,9 @@ steps:
             Config {
                 steps: vec![
                     Step::Send("hello world".into()),
-                    Step::Throttle(throttle::Config {
+                    Step::Throttle(Throttle {
                         reads: None,
-                        writes: Some(throttle::Throttle {
+                        writes: Some(throttle::Config {
                             bytes: 1,
                             time: Time { sec: 2, ms: 0 }
                         }),
