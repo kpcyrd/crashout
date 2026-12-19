@@ -1,7 +1,6 @@
 use crate::Context;
 use crate::config::{Recv, Step};
 use crate::errors::*;
-use rustls_platform_verifier::BuilderVerifierExt;
 use std::mem::DropGuard;
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -10,13 +9,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::{JoinSet, yield_now};
 use tokio::time::{self, Duration, timeout};
-use tokio_rustls::{
-    TlsConnector,
-    client::TlsStream,
-    rustls::{
-        ClientConfig, DEFAULT_VERSIONS, crypto::aws_lc_rs::default_provider, pki_types::ServerName,
-    },
-};
+use tokio_rustls::{TlsConnector, client::TlsStream, rustls::pki_types::ServerName};
 
 const SPAWN_RATE: Duration = Duration::from_millis(1);
 // The host is considered alive if the connection didn't get closed during this time
@@ -50,7 +43,7 @@ async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<
             }
             Step::Throttle { reads, writes } => todo!(),
             Step::Tls { sni } => {
-                let tls = rustls(socket, sni.as_deref()).await?;
+                let tls = rustls(socket, sni.as_deref(), &ctx).await?;
                 socket = Box::new(tls);
             }
             Step::Sleep { sec, ms } => {
@@ -71,13 +64,9 @@ async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<
 async fn rustls<T: AsyncRead + AsyncWrite + Unpin>(
     stream: T,
     sni: Option<&str>,
+    ctx: &Context,
 ) -> Result<TlsStream<T>> {
-    let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_protocol_versions(DEFAULT_VERSIONS)
-        .unwrap()
-        .with_platform_verifier()
-        .unwrap()
-        .with_no_client_auth();
+    let mut config = ctx.tls.clone();
 
     let domain = if let Some(sni) = sni {
         sni
@@ -211,14 +200,16 @@ mod tests {
     use tokio::io::ReadBuf;
 
     fn ctx(config: Config) -> Arc<Context> {
-        Arc::new(Context::new(
+        let ctx = Context::new(
             &Args {
                 config: None,
                 limit: 10,
                 target: "127.0.0.1:1234".parse().unwrap(),
             },
             config,
-        ))
+        )
+        .unwrap();
+        Arc::new(ctx)
     }
 
     struct Chunks<'a> {

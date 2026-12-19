@@ -12,6 +12,7 @@ use clap::Parser;
 use colored::{Color, Colorize};
 use crossterm::event::{KeyCode, KeyModifiers};
 use futures_util::StreamExt;
+use rustls_platform_verifier::BuilderVerifierExt;
 use std::fmt::NumBuffer;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,6 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{self, Duration};
+use tokio_rustls::rustls::{
+    self, ClientConfig, DEFAULT_VERSIONS, crypto::aws_lc_rs::default_provider,
+};
 
 pub struct Context {
     target: SocketAddr,
@@ -27,18 +31,25 @@ pub struct Context {
     paused: AtomicBool,
     syn: AtomicU64,
     established: AtomicU64,
+    tls: rustls::ClientConfig,
 }
 
 impl Context {
-    fn new(args: &Args, config: Config) -> Self {
-        Self {
+    fn new(args: &Args, config: Config) -> Result<Self> {
+        let tls = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_protocol_versions(DEFAULT_VERSIONS)?
+            .with_platform_verifier()?
+            .with_no_client_auth();
+
+        Ok(Self {
             target: args.target,
             config,
             limit: args.limit,
             paused: Default::default(),
             syn: Default::default(),
             established: Default::default(),
-        }
+            tls,
+        })
     }
 
     fn is_paused(&self) -> bool {
@@ -176,7 +187,7 @@ async fn main() -> Result<()> {
         Default::default()
     };
 
-    let ctx = Arc::new(Context::new(&args, config));
+    let ctx = Arc::new(Context::new(&args, config)?);
 
     crossterm::terminal::enable_raw_mode()?;
     let ret = run(&ctx).await;
