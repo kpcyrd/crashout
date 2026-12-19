@@ -30,6 +30,7 @@ impl<T: AsyncBufRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 type DynStream<'a> = Box<dyn AsyncStream + 'a>;
 
 async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<()> {
+    let mut throttles = Vec::new();
     for step in &ctx.config.steps {
         match step {
             Step::Send(data) => {
@@ -48,9 +49,14 @@ async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<
             }
             Step::Throttle(throttle) => {
                 let throttled = throttle::Stream::new(socket, throttle.clone());
+                throttles.push(throttled.control());
                 socket = Box::new(BufStream::new(throttled));
             }
-            Step::Unthrottle => todo!(),
+            Step::Unthrottle => {
+                if let Some(throttle) = throttles.pop() {
+                    throttle.disable();
+                }
+            }
             Step::Tls { sni } => {
                 let tls = rustls(socket, sni.as_deref(), &ctx).await?;
                 socket = Box::new(BufStream::new(tls));
@@ -314,6 +320,99 @@ mod tests {
         let mut received = [0; 6];
         peer.read_exact(&mut received).await.unwrap();
         assert_eq!(&received, b"hello!");
+    }
+
+    fn write_limit() -> crate::config::Throttle {
+        crate::config::Throttle {
+            reads: None,
+            writes: Some(throttle::Config {
+                bytes: 1,
+                time: crate::config::Time { sec: 60, ms: 0 },
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn unthrottle_removes_latest_limit_but_keeps_earlier_limit() {
+        let (socket, mut peer) = tokio::io::duplex(16);
+        peer.write_all(b"xy").await.unwrap();
+        let read_limit = crate::config::Throttle {
+            reads: write_limit().writes,
+            writes: None,
+        };
+        let steps = vec![
+            Step::Throttle(read_limit),
+            Step::Recv(Recv::Exact("x".into())),
+            Step::Throttle(write_limit()),
+            Step::Send("a".into()),
+            Step::Unthrottle,
+            Step::Send("bc".into()),
+            Step::Recv(Recv::Exact("y".into())),
+            Step::Disconnect,
+        ];
+        let task = task_connected(Box::new(BufStream::new(socket)), ctx(Config { steps }));
+        tokio::pin!(task);
+
+        let mut received = [0; 3];
+        tokio::select! {
+            result = &mut task => panic!("task completed before the earlier limit blocked: {result:?}"),
+            result = time::timeout(Duration::from_secs(1), peer.read_exact(&mut received)) => {
+                result.unwrap().unwrap();
+            }
+        }
+        assert_eq!(&received, b"abc");
+        assert!(
+            time::timeout(Duration::from_millis(50), &mut task)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_unthrottle_removes_all_limits() {
+        let (socket, mut peer) = tokio::io::duplex(16);
+        let steps = vec![
+            Step::Unthrottle,
+            Step::Send("a".into()),
+            Step::Throttle(write_limit()),
+            Step::Throttle(write_limit()),
+            Step::Send("b".into()),
+            Step::Unthrottle,
+            Step::Unthrottle,
+            Step::Unthrottle,
+            Step::Send("cde".into()),
+            Step::Disconnect,
+        ];
+        time::timeout(
+            Duration::from_secs(1),
+            task_connected(Box::new(BufStream::new(socket)), ctx(Config { steps })),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut received = [0; 5];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn unthrottle_preserves_buffered_reads() {
+        let (socket, mut peer) = tokio::io::duplex(32);
+        peer.write_all(b"first\nsecond").await.unwrap();
+        let steps = vec![
+            Step::Throttle(write_limit()),
+            Step::Recv(Recv::Until("\n".into())),
+            Step::Unthrottle,
+            Step::Recv(Recv::Exact("second".into())),
+            Step::Disconnect,
+        ];
+        time::timeout(
+            Duration::from_secs(1),
+            task_connected(Box::new(BufStream::new(socket)), ctx(Config { steps })),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 
     #[tokio::test]

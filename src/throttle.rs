@@ -1,6 +1,8 @@
 use crate::config::{self, Time};
 use serde::Deserialize;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{self, AsyncRead, AsyncWrite};
 use tokio::time::{self, Sleep};
@@ -16,6 +18,7 @@ pub struct Throttle {
     throttle: Option<Config>,
     sleep: Option<Pin<Box<Sleep>>>,
     permitted_bytes: usize,
+    enabled: Arc<AtomicBool>,
 }
 
 impl Throttle {
@@ -25,10 +28,16 @@ impl Throttle {
             throttle: config,
             sleep: None,
             permitted_bytes,
+            enabled: Arc::new(AtomicBool::new(true)),
         }
     }
 
     pub fn poll_permitted_bytes(&mut self, cx: &mut Context<'_>) -> Poll<usize> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            self.sleep = None;
+            return Poll::Ready(usize::MAX);
+        }
+
         let Some(throttle) = &self.throttle else {
             return Poll::Ready(usize::MAX);
         };
@@ -59,10 +68,29 @@ pub struct Stream<RW> {
     inner: Reader<Writer<RW>>,
 }
 
+pub struct Control {
+    reads: Arc<AtomicBool>,
+    writes: Arc<AtomicBool>,
+}
+
+impl Control {
+    pub fn disable(self) {
+        self.reads.store(false, Ordering::Relaxed);
+        self.writes.store(false, Ordering::Relaxed);
+    }
+}
+
 impl<RW> Stream<RW> {
     pub fn new(inner: RW, throttle: config::Throttle) -> Self {
         Self {
             inner: Reader::new(Writer::new(inner, throttle.writes), throttle.reads),
+        }
+    }
+
+    pub fn control(&self) -> Control {
+        Control {
+            reads: Arc::clone(&self.inner.throttle.enabled),
+            writes: Arc::clone(&self.inner.inner.throttle.enabled),
         }
     }
 }
@@ -233,6 +261,54 @@ mod tests {
         let mut received = Vec::new();
         peer.read_to_end(&mut received).await.unwrap();
         assert_eq!(received, b"world");
+    }
+
+    #[tokio::test]
+    async fn disabling_stream_removes_read_and_write_limits() {
+        let (inner, mut peer) = io::duplex(16);
+        let limit = Config {
+            bytes: 1,
+            time: Time { sec: 60, ms: 0 },
+        };
+        let mut stream = Stream::new(
+            inner,
+            config::Throttle {
+                reads: Some(limit.clone()),
+                writes: Some(limit),
+            },
+        );
+        let control = stream.control();
+
+        peer.write_all(b"abc").await.unwrap();
+        let mut received = [0; 3];
+        assert_eq!(stream.read(&mut received).await.unwrap(), 1);
+        assert_eq!(stream.write(b"xyz").await.unwrap(), 1);
+        assert!(
+            time::timeout(Duration::from_millis(20), stream.read(&mut received[1..]))
+                .await
+                .is_err()
+        );
+        assert!(
+            time::timeout(Duration::from_millis(20), stream.write(b"yz"))
+                .await
+                .is_err()
+        );
+
+        control.disable();
+        time::timeout(
+            Duration::from_secs(1),
+            stream.read_exact(&mut received[1..]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        time::timeout(Duration::from_secs(1), stream.write_all(b"yz"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received, b"abc");
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"xyz");
     }
 
     #[tokio::test]

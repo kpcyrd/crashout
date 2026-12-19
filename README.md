@@ -18,16 +18,20 @@ steps:
   # Send a string
   - send: "Hello"
   # Throttle the write speed to 1 byte every 2 seconds
+  # Always relative to the current stream, so doing this before or after TLS matters
   - throttle:
       writes:
-      bytes: 1
-      sec: 2
+        bytes: 1
+        sec: 2
   # Initiate a TLS handshake with the specified SNI
   - tls:
       sni: "example.com"
   # Receive an exact pattern, otherwise close the connection
   - recv:
       exact: "HTTP/1.1 200"
+  # Remove the most recently added throttle, leaves all previous throttles intact
+  # Does nothing if there is no active throttle
+  - unthrottle:
   # Receive until a specific sequence/pattern is found, or the connection is closed
   - recv:
       until: "\r\n\r\n"
