@@ -1,7 +1,9 @@
 use crate::errors::*;
+use crate::throttle;
 use serde::Deserialize;
 use std::path::Path;
 use tokio::fs;
+use tokio::time::Duration;
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct Config {
@@ -29,21 +31,26 @@ impl Config {
 pub enum Step {
     Send(String),
     Recv(Recv),
-    Throttle {
-        reads: Option<Throttle>,
-        writes: Option<Throttle>,
-    },
-    Tls {
-        sni: Option<String>,
-    },
-    Sleep {
-        #[serde(default)]
-        sec: u64,
-        #[serde(default)]
-        ms: u64,
-    },
+    Throttle(throttle::Config),
+    Unthrottle,
+    Tls { sni: Option<String> },
+    Sleep(Time),
     Shutdown,
     Disconnect,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Time {
+    #[serde(default)]
+    pub sec: u64,
+    #[serde(default)]
+    pub ms: u64,
+}
+
+impl Time {
+    pub fn to_duration(&self) -> Duration {
+        Duration::from_secs(self.sec) + Duration::from_millis(self.ms)
+    }
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -51,12 +58,6 @@ pub enum Step {
 pub enum Recv {
     Until(String),
     Exact(String),
-}
-
-#[derive(Debug, PartialEq, Deserialize)]
-pub struct Throttle {
-    pub bytes: u64,
-    pub sec: u64,
 }
 
 #[cfg(test)]
@@ -85,6 +86,7 @@ steps:
 - send: "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
 - recv:
     exact: "HTTP/1.1 200"
+- unthrottle:
 - recv:
     until: "\r\n\r\n"
 - shutdown:
@@ -99,18 +101,22 @@ steps:
             Config {
                 steps: vec![
                     Step::Send("hello world".into()),
-                    Step::Throttle {
+                    Step::Throttle(throttle::Config {
                         reads: None,
-                        writes: Some(Throttle { bytes: 1, sec: 2 }),
-                    },
+                        writes: Some(throttle::Throttle {
+                            bytes: 1,
+                            time: Time { sec: 2, ms: 0 }
+                        }),
+                    }),
                     Step::Tls {
                         sni: Some("example.com".into())
                     },
                     Step::Send("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".into()),
                     Step::Recv(Recv::Exact("HTTP/1.1 200".into())),
+                    Step::Unthrottle,
                     Step::Recv(Recv::Until("\r\n\r\n".into())),
                     Step::Shutdown,
-                    Step::Sleep { sec: 1, ms: 500 },
+                    Step::Sleep(Time { sec: 1, ms: 500 }),
                     Step::Disconnect,
                 ]
             }

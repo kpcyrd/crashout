@@ -3,6 +3,7 @@ pub mod config;
 pub mod errors;
 pub mod health;
 pub mod net;
+pub mod throttle;
 
 use crate::args::Args;
 use crate::config::Config;

@@ -1,6 +1,7 @@
 use crate::Context;
 use crate::config::{Recv, Step};
 use crate::errors::*;
+use crate::throttle;
 use std::mem::DropGuard;
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -45,13 +46,17 @@ async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<
                     bail!("Unexpected data received");
                 }
             }
-            Step::Throttle { reads, writes } => todo!(),
+            Step::Throttle(throttle) => {
+                let throttled = throttle::Stream::new(socket, throttle.clone());
+                socket = Box::new(BufStream::new(throttled));
+            }
+            Step::Unthrottle => todo!(),
             Step::Tls { sni } => {
                 let tls = rustls(socket, sni.as_deref(), &ctx).await?;
                 socket = Box::new(BufStream::new(tls));
             }
-            Step::Sleep { sec, ms } => {
-                let duration = Duration::from_secs(*sec) + Duration::from_millis(*ms);
+            Step::Sleep(time) => {
+                let duration = time.to_duration();
                 time::sleep(duration).await;
             }
             Step::Shutdown => {
