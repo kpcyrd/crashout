@@ -2,6 +2,7 @@ use crate::Context;
 use crate::config::{Recv, Step};
 use crate::errors::*;
 use crate::throttle;
+use crate::tls;
 use std::mem::DropGuard;
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -13,7 +14,6 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::{JoinSet, yield_now};
 use tokio::time::{self, Duration, timeout};
-use tokio_rustls::{TlsConnector, client::TlsStream, rustls::pki_types::ServerName};
 
 const SPAWN_RATE: Duration = Duration::from_millis(1);
 // The host is considered alive if the connection didn't get closed during this time
@@ -57,8 +57,8 @@ async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<
                     throttle.disable();
                 }
             }
-            Step::Tls { sni } => {
-                let tls = rustls(socket, sni.as_deref(), &ctx).await?;
+            Step::Tls { sni, skip_verify } => {
+                let tls = tls::negotiate(socket, sni.as_deref(), *skip_verify, &ctx).await?;
                 socket = Box::new(BufStream::new(tls));
             }
             Step::Sleep(time) => {
@@ -74,28 +74,6 @@ async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<
 
     // Slowly read from the socket to check if we got disconnected
     wait_until_fin(&mut socket).await
-}
-
-async fn rustls<T: AsyncRead + AsyncWrite + Unpin>(
-    stream: T,
-    sni: Option<&str>,
-    ctx: &Context,
-) -> Result<TlsStream<T>> {
-    let mut config = ctx.tls.clone();
-
-    let domain = if let Some(sni) = sni {
-        sni
-    } else {
-        config.enable_sni = false;
-        "localhost"
-    };
-
-    let domain = ServerName::try_from(domain)?.to_owned();
-
-    let connector = TlsConnector::from(Arc::new(config));
-    let stream = connector.connect(domain, stream).await?;
-
-    Ok(stream)
 }
 
 async fn recv_until<R: AsyncBufRead + Unpin>(reader: &mut R, needle: &[u8]) -> io::Result<()> {

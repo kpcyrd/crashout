@@ -33,12 +33,15 @@ pub enum Step {
     Recv(Recv),
     Throttle(Throttle),
     Unthrottle,
-    Tls { sni: Option<String> },
+    Tls {
+        sni: Option<String>,
+        #[serde(default)]
+        skip_verify: bool,
+    },
     Sleep(Time),
     Shutdown,
     Disconnect,
 }
-
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Throttle {
@@ -116,7 +119,8 @@ steps:
                         }),
                     }),
                     Step::Tls {
-                        sni: Some("example.com".into())
+                        sni: Some("example.com".into()),
+                        skip_verify: false,
                     },
                     Step::Send("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".into()),
                     Step::Recv(Recv::Exact("HTTP/1.1 200".into())),
