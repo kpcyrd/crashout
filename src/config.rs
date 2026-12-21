@@ -34,6 +34,11 @@ impl Config {
                 skip_verify: true,
             });
         }
+        if let Some(data) = &args.data {
+            config
+                .steps
+                .push(Step::Send(data.as_encoded_bytes().into()));
+        }
         config
     }
 }
@@ -41,7 +46,7 @@ impl Config {
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
-    Send(String),
+    Send(Binary),
     Recv(Recv),
     Throttle(Throttle),
     Unthrottle,
@@ -53,6 +58,34 @@ pub enum Step {
     Sleep(Time),
     Shutdown,
     Disconnect,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum Binary {
+    Str(String),
+    Bytes(Vec<u8>),
+}
+
+impl From<&str> for Binary {
+    fn from(s: &str) -> Self {
+        Binary::Str(s.to_string())
+    }
+}
+
+impl From<&[u8]> for Binary {
+    fn from(bytes: &[u8]) -> Self {
+        Binary::Bytes(bytes.to_vec())
+    }
+}
+
+impl Binary {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Str(s) => s.as_bytes(),
+            Self::Bytes(b) => b,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -142,6 +175,21 @@ steps:
                     Step::Sleep(Time { sec: 1, ms: 500 }),
                     Step::Disconnect,
                 ]
+            }
+        );
+    }
+
+    #[test]
+    fn test_binary_data() {
+        let data = r#"
+steps:
+- send: [0x00, 0xc3, 0x28, 0x20, 0xa0, 0xa1]
+"#;
+        let config = Config::parse(data).unwrap();
+        assert_eq!(
+            config,
+            Config {
+                steps: vec![Step::Send(Binary::Bytes(b"\x00\xc3\x28 \xa0\xa1".to_vec()))],
             }
         );
     }

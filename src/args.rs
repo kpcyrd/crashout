@@ -1,4 +1,5 @@
 use clap::Parser;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -13,6 +14,9 @@ pub struct Args {
     /// Enable TLS handshake (if no config is provided)
     #[arg(short = 'T', long)]
     pub tls: bool,
+    /// Send data on the connection (if no config is provided)
+    #[arg(short = 'd', long)]
+    pub data: Option<OsString>,
     /// Target address to connect to
     pub target: SocketAddr,
     /// Server name for TLS handshake (if enabled and no config is provided)
