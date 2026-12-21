@@ -79,6 +79,13 @@ cargo run --example echo-adv -- 127.0.0.1:12345 -n 512 --rlimit --read-timeout 1
 crashout 127.0.0.1:12345
 ```
 
+## Test with TLS
+```sh
+cargo run --example tls -- 127.0.0.1:12345
+
+crashout -T 127.0.0.1:12345
+```
+
 ## License
 
 `AGPL-3.0-or-later`
