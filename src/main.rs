@@ -180,7 +180,7 @@ async fn main() -> Result<()> {
     let config = if let Some(config) = &args.config {
         Config::load_from(config).await?
     } else {
-        Default::default()
+        Config::default_with_args(&args)
     };
 
     let ctx = Arc::new(Context::new(&args, config)?);

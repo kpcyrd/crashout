@@ -1,3 +1,4 @@
+use crate::args::Args;
 use crate::errors::*;
 use crate::throttle;
 use serde::Deserialize;
@@ -23,6 +24,17 @@ impl Config {
             .with_context(|| format!("Failed to read file: {p:?}"))?;
         let config = Self::parse(&s).with_context(|| format!("Failed to parse file: {p:?}"))?;
         Ok(config)
+    }
+
+    pub fn default_with_args(args: &Args) -> Self {
+        let mut config = Self::default();
+        if args.tls {
+            config.steps.push(Step::Tls {
+                sni: args.server_name.clone(),
+                skip_verify: true,
+            });
+        }
+        config
     }
 }
 

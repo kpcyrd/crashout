@@ -239,7 +239,9 @@ mod tests {
             &Args {
                 config: None,
                 limit: 10,
+                tls: false,
                 target: "127.0.0.1:1234".parse().unwrap(),
+                server_name: None,
             },
             config,
         )
