@@ -4,7 +4,7 @@ use crate::errors::*;
 use crate::throttle;
 use crate::tls;
 use std::mem::DropGuard;
-use std::ops::DerefMut;
+use std::ops::{ControlFlow, DerefMut};
 use std::sync::Arc;
 use tokio::io::{
     self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
@@ -30,46 +30,71 @@ trait AsyncStream: AsyncBufRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncBufRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 type DynStream<'a> = Box<dyn AsyncStream + 'a>;
 
+async fn run_step<'a>(
+    mut socket: DynStream<'a>,
+    throttles: &mut Vec<throttle::Control>,
+    step: &Step,
+    ctx: &Arc<Context>,
+) -> Result<(DynStream<'a>, ControlFlow<()>)> {
+    match step {
+        Step::Send(data) => {
+            socket.write_all(data.as_bytes()).await?;
+            socket.flush().await?;
+        }
+        Step::Recv(Recv::Until(recv)) => {
+            recv_until(&mut socket, recv.as_bytes()).await?;
+        }
+        Step::Recv(Recv::Exact(recv)) => {
+            let mut buf = vec![0u8; recv.len()];
+            socket.read_exact(&mut buf).await?;
+            if buf != recv.as_bytes() {
+                bail!("Unexpected data received");
+            }
+        }
+        Step::Throttle(throttle) => {
+            let throttled = throttle::Stream::new(socket, throttle.clone());
+            throttles.push(throttled.control());
+            socket = Box::new(BufStream::new(throttled));
+        }
+        Step::Unthrottle => {
+            if let Some(throttle) = throttles.pop() {
+                throttle.disable();
+            }
+        }
+        Step::Tls { sni, skip_verify } => {
+            let tls = tls::negotiate(socket, sni.as_deref(), *skip_verify, ctx).await?;
+            socket = Box::new(BufStream::new(tls));
+        }
+        Step::Sleep(time) => {
+            let duration = time.to_duration();
+            time::sleep(duration).await;
+        }
+        Step::Shutdown => {
+            socket.shutdown().await?;
+        }
+        Step::Disconnect => return Ok((socket, ControlFlow::Break(()))),
+        Step::Loop(steps) => loop {
+            for step in steps {
+                let (new_socket, control) =
+                    Box::pin(async { run_step(socket, throttles, step, ctx).await }).await?;
+                socket = new_socket;
+                if let ControlFlow::Break(value) = control {
+                    return Ok((socket, ControlFlow::Break(value)));
+                }
+            }
+        },
+    }
+
+    Ok((socket, ControlFlow::Continue(())))
+}
+
 async fn task_connected(mut socket: DynStream<'_>, ctx: Arc<Context>) -> Result<()> {
     let mut throttles = Vec::new();
     for step in &ctx.config.steps {
-        match step {
-            Step::Send(data) => {
-                socket.write_all(data.as_bytes()).await?;
-                socket.flush().await?;
-            }
-            Step::Recv(Recv::Until(recv)) => {
-                recv_until(&mut socket, recv.as_bytes()).await?;
-            }
-            Step::Recv(Recv::Exact(recv)) => {
-                let mut buf = vec![0u8; recv.len()];
-                socket.read_exact(&mut buf).await?;
-                if buf != recv.as_bytes() {
-                    bail!("Unexpected data received");
-                }
-            }
-            Step::Throttle(throttle) => {
-                let throttled = throttle::Stream::new(socket, throttle.clone());
-                throttles.push(throttled.control());
-                socket = Box::new(BufStream::new(throttled));
-            }
-            Step::Unthrottle => {
-                if let Some(throttle) = throttles.pop() {
-                    throttle.disable();
-                }
-            }
-            Step::Tls { sni, skip_verify } => {
-                let tls = tls::negotiate(socket, sni.as_deref(), *skip_verify, &ctx).await?;
-                socket = Box::new(BufStream::new(tls));
-            }
-            Step::Sleep(time) => {
-                let duration = time.to_duration();
-                time::sleep(duration).await;
-            }
-            Step::Shutdown => {
-                socket.shutdown().await?;
-            }
-            Step::Disconnect => return Ok(()),
+        let (new_socket, control) = run_step(socket, &mut throttles, step, &ctx).await?;
+        socket = new_socket;
+        if let ControlFlow::Break(value) = control {
+            return Ok(value);
         }
     }
 

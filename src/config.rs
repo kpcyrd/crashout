@@ -58,6 +58,7 @@ pub enum Step {
     Sleep(Time),
     Shutdown,
     Disconnect,
+    Loop(Vec<Step>),
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -190,6 +191,22 @@ steps:
             config,
             Config {
                 steps: vec![Step::Send(Binary::Bytes(b"\x00\xc3\x28 \xa0\xa1".to_vec()))],
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_loop() {
+        let data = r#"
+steps:
+- loop:
+  - send: "hello\r\n"
+"#;
+        let config = Config::parse(data).unwrap();
+        assert_eq!(
+            config,
+            Config {
+                steps: vec![Step::Loop(vec![Step::Send("hello\r\n".into())])]
             }
         );
     }
