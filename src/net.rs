@@ -20,6 +20,7 @@ const SPAWN_RATE: Duration = Duration::from_millis(1);
 // If a server ran out of file descriptors, it may SYN-ACK, then immediately close the connection
 const ALIVENESS_CUTOFF: Duration = Duration::from_millis(150);
 
+#[derive(PartialEq)]
 pub enum Exit {
     Rejected,
     Accepted,
@@ -202,16 +203,23 @@ pub async fn run(ctx: &Arc<Context>, health_tx: mpsc::UnboundedSender<Exit>) -> 
                 // If there's no exit value, the task has already reported itself
                 match exit {
                     Ok(Some(exit)) => {
+                        // If the attempt was rejected, increment the rejected counter
+                        if exit == Exit::Rejected {
+                            ctx.incr_rejected();
+                        }
+
                         health_tx.send(exit).ok();
                     }
                     Ok(None) => {
-                        // Task has already reported itself, nothing to do
+                        // Task has already reported itself, report a close
+                        ctx.incr_closed();
                     }
                     Err(_) => {
                         // A task has panicked, ignore
                     }
                 }
             }
+            // TODO: unpause needs to be an event or it won't correctly restart in some cases
             _ = time::sleep(SPAWN_RATE), if ctx.has_capacity(&tasks) => {
                 continue;
             }

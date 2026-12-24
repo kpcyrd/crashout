@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use std::fmt::NumBuffer;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{self, Duration};
@@ -30,6 +30,8 @@ pub struct Context {
     paused: AtomicBool,
     syn: AtomicU64,
     established: AtomicU64,
+    rejected: AtomicU32,
+    closed: AtomicU32,
     tls: rustls::ClientConfig,
 }
 
@@ -44,6 +46,8 @@ impl Context {
             paused: Default::default(),
             syn: Default::default(),
             established: Default::default(),
+            rejected: Default::default(),
+            closed: Default::default(),
             tls,
         })
     }
@@ -83,6 +87,14 @@ impl Context {
     fn decr_estab(&self) {
         self.established.fetch_sub(1, Ordering::Relaxed);
     }
+
+    fn incr_closed(&self) {
+        self.closed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn incr_rejected(&self) {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn render_status_line(ctx: &Context, health: &Health) {
@@ -101,8 +113,31 @@ fn render_status_line(ctx: &Context, health: &Health) {
     };
     let health = health.format_into(&mut buf);
 
+    let mut extra = String::new();
+    let closed = ctx.closed.swap(0, Ordering::Relaxed);
+    if closed > 0 {
+        extra.push_str(": ");
+        extra.push_str(&"closed=".bold().to_string());
+        let mut buf = NumBuffer::new();
+        let closed = closed.format_into(&mut buf);
+        extra.push_str(&closed.yellow().bold().to_string());
+    }
+
+    let rejected = ctx.rejected.swap(0, Ordering::Relaxed);
+    if rejected > 0 {
+        if extra.is_empty() {
+            extra.push_str(": ");
+        } else {
+            extra.push_str(", ");
+        }
+        extra.push_str(&"rejected=".bold().to_string());
+        let mut buf = NumBuffer::new();
+        let rejected = rejected.format_into(&mut buf);
+        extra.push_str(&rejected.yellow().bold().to_string());
+    }
+
     println!(
-        "{} {}{}, {}{}, {}{}{}\r",
+        "{} {}{}, {}{}, {}{}{}{}\r",
         if ctx.is_paused() {
             "[p]aused>".color(Color::Cyan).bold()
         } else {
@@ -114,7 +149,8 @@ fn render_status_line(ctx: &Context, health: &Health) {
         established.green().bold(),
         "down=".bold(),
         health.color(health_color).bold(),
-        "%".bold()
+        "%".bold(),
+        extra
     );
 }
 
