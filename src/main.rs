@@ -18,7 +18,7 @@ use std::fmt::NumBuffer;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{self, Duration};
 use tokio_rustls::rustls;
@@ -33,6 +33,7 @@ pub struct Context {
     rejected: AtomicU32,
     closed: AtomicU32,
     tls: rustls::ClientConfig,
+    notify_unpause: Notify,
 }
 
 impl Context {
@@ -49,6 +50,7 @@ impl Context {
             rejected: Default::default(),
             closed: Default::default(),
             tls,
+            notify_unpause: Notify::new(),
         })
     }
 
@@ -57,11 +59,19 @@ impl Context {
     }
 
     fn toggle_paused(&self) {
-        self.paused.fetch_xor(true, Ordering::Relaxed);
+        let old_value = self.paused.fetch_xor(true, Ordering::Relaxed);
+        if old_value {
+            // We are unpausing
+            self.notify_unpause.notify_waiters();
+        }
     }
 
     pub fn has_capacity<T>(&self, tasks: &JoinSet<T>) -> bool {
         !self.is_paused() && (tasks.len() as u64) < self.limit
+    }
+
+    pub async fn wait_unpause(&self) {
+        self.notify_unpause.notified().await;
     }
 
     fn syn(&self) -> u64 {

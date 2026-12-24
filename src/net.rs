@@ -219,14 +219,13 @@ pub async fn run(ctx: &Arc<Context>, health_tx: mpsc::UnboundedSender<Exit>) -> 
                     }
                 }
             }
-            // TODO: unpause needs to be an event or it won't correctly restart in some cases
+            // After a tiny delay, if we have capacity, try to schedule, else wait for another event
             _ = time::sleep(SPAWN_RATE), if ctx.has_capacity(&tasks) => {
                 continue;
             }
-            else => {
-                // Slight delay to prevent busy looping
-                // TODO: this should be an actual wakeup mechanism instead of polling with sleep
-                time::sleep(Duration::from_millis(100)).await;
+            // Wait for an unpause event
+            _ = ctx.wait_unpause() => {
+                continue;
             }
         }
     }
